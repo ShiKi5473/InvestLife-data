@@ -1,0 +1,23 @@
+name: Keepalive Scheduled Workflows
+
+on:
+  schedule:
+    # Run once on the 1st of every month at 01:00 UTC to keep scheduled workflows active
+    # (GitHub disables scheduled workflows in public repos after 60 days without repo activity)
+    - cron: "0 1 1 * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Re-enable scheduled workflow to reset 60-day inactivity clock
+        run: |
+          gh api --method PUT "/repos/${{ github.repository }}/actions/workflows/eod.yml/enable"
+          echo "Keepalive ping completed for ${{ github.repository }}"

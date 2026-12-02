@@ -1,0 +1,87 @@
+name: Daily Market Data Bundle
+
+on:
+  schedule:
+    # Mon-Fri CST 14:40, 15:20, 16:30, 19:00 (UTC+8 -> UTC 06:40, 07:20, 08:30, 11:00)
+    - cron: "40 6 * * 1-5"
+    - cron: "20 7 * * 1-5"
+    - cron: "30 8 * * 1-5"
+    - cron: "0 11 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and upload even if latestEodDate matches previous manifest"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-market-data-bundle
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download existing data-latest release assets (if any)
+        run: |
+          mkdir -p prev dist
+          if gh release view data-latest >/dev/null 2>&1; then
+            gh release download data-latest --dir prev --pattern "*" || true
+          fi
+
+      - name: Build and validate daily bundle
+        run: |
+          YEAR_MONTH=$(TZ="Asia/Taipei" date +%Y-%m)
+          ARGS=(--out-dir dist --manual-holidays config/manual_holidays.json)
+          if [ -f prev/manifest.json ]; then
+            ARGS+=(--prev-manifest prev/manifest.json)
+          fi
+          if [ -f prev/metadata.json.gz ]; then
+            ARGS+=(--prev-metadata prev/metadata.json.gz)
+          fi
+          if [ -f "prev/${YEAR_MONTH}.csv.gz" ]; then
+            ARGS+=(--prev-month-eod "prev/${YEAR_MONTH}.csv.gz")
+          elif [ -f "prev/eod/${YEAR_MONTH}.csv.gz" ]; then
+            ARGS+=(--prev-month-eod "prev/eod/${YEAR_MONTH}.csv.gz")
+          fi
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.force }}" != "true" ]; then
+            ARGS+=(--skip-if-unchanged)
+          fi
+          python -m src.build_daily "${ARGS[@]}"
+
+      - name: Publish to GitHub Release data-latest
+        run: |
+          if [ -f dist/.skipped ]; then
+            echo "latestEodDate already published today; skipping upload."
+            exit 0
+          fi
+          if ! gh release view data-latest >/dev/null 2>&1; then
+            gh release create data-latest --title "Daily Market Data Bundle (Latest)" --notes "Automated static market data bundle (schemaVersion 1)."
+          fi
+          ASSETS=(dist/manifest.json dist/metadata.json.gz)
+          for f in dist/eod/*.csv.gz dist/calendar/*.json; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+          gh release upload data-latest "${ASSETS[@]}" --clobber

@@ -1,0 +1,4 @@
+{
+  "notes": "Manual overrides for ad-hoc market closures such as typhoon days. Key is year string; value is list of {date, name}. Dates will be merged into holidays and excluded from tradingDays.",
+  "overrides": {}
+}
