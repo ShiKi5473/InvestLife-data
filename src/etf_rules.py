@@ -49,7 +49,7 @@ DEFAULT_INDUSTRY_NAMES: dict[str, str] = {
 # Covers leveraged/inverse ETFs (L/R suffixes) and unleveraged index lookups using public index metadata.
 _LEVERAGED_INDEX_PROXY_RULES: list[tuple[tuple[str, ...], str, str | None]] = [
     (("臺灣50", "台灣50"), "BROAD_EQUITY", "0050"),
-    (("發行量加權股價", "臺灣加權", "台灣加權"), "BROAD_EQUITY", "0050"),
+    (("發行量加權股價", "臺灣加權", "台灣加權"), "BROAD_EQUITY", "IR0001"),
     (("MSCI台灣", "MSCI臺灣"), "BROAD_EQUITY", "006203"),
     (("藍籌30", "藍籌"), "BROAD_EQUITY", "00690"),
     (("工業菁英30", "工業30"), "THEMATIC_SECTOR", "00728"),

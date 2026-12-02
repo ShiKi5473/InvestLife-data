@@ -14,6 +14,7 @@ from src.common import (
     is_etf_symbol,
     normalize_decimal,
     parse_decimal_or_none,
+    read_gzip_json,
     write_gzip_json,
 )
 from src.etf_rules import DEFAULT_INDUSTRY_NAMES, classify_etf
@@ -32,7 +33,7 @@ MONEYDJ_HOLDINGS_URL = "https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm"
 _HOLDING_ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
 _HOLDING_CELL_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
-_TW_CODE_RE = re.compile(r"\(([0-9A-Z]{4,6})\.TW\)")
+_TW_CODE_RE = re.compile(r"\(([0-9A-Z]{4,6})\.TWO?\)")
 
 
 def fetch_industry_map(client: PoliteHttpClient) -> dict[str, str]:
@@ -83,7 +84,7 @@ def aggregate_etf_holdings(
         return None, None
 
     total_weight = sum((w for _, w in holdings), Decimal("0"))
-    if total_weight < Decimal("0.85") or total_weight > Decimal("1.05"):
+    if total_weight < Decimal("0.80") or total_weight > Decimal("1.05"):
         return None, None
 
     sector_totals: dict[str, Decimal] = defaultdict(Decimal)
@@ -104,6 +105,93 @@ def aggregate_etf_holdings(
         for sym, w in holdings[:10]
     ]
     return sector_weights, top_holdings
+
+
+def compute_taiex_benchmark_weights(
+    twse_shares: dict[str, Decimal],
+    eod_prices: dict[str, str],
+    stock_industry_map: dict[str, str],
+) -> tuple[dict[str, str] | None, list[dict[str, str]] | None]:
+    """Compute TAIEX (IR0001) market-cap sectorWeights and top-10 topHoldings from TWSE shares and closes."""
+    caps_by_symbol: list[tuple[Decimal, str]] = []
+    sector_caps: dict[str, Decimal] = defaultdict(Decimal)
+    total_cap = Decimal("0")
+
+    for sym, shares in twse_shares.items():
+        if not (sym.isdigit() and len(sym) == 4) or sym.startswith(("00", "91")) or shares <= 0:
+            continue
+        close = parse_decimal_or_none(eod_prices.get(sym))
+        if close is None or close <= 0:
+            continue
+        cap = shares * close
+        total_cap += cap
+        sector = stock_industry_map.get(sym) or "其他"
+        sector_caps[sector] += cap
+        caps_by_symbol.append((cap, sym))
+
+    if total_cap <= 0 or not caps_by_symbol:
+        return None, None
+
+    sector_weights: dict[str, str] = {}
+    for sector, amt in sorted(sector_caps.items(), key=lambda item: item[1], reverse=True):
+        ratio = (amt / total_cap).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if ratio > 0:
+            sector_weights[sector] = normalize_decimal(ratio)
+
+    caps_by_symbol.sort(key=lambda x: (-x[0], x[1]))
+    top_holdings = [
+        {"symbol": sym, "weight": normalize_decimal((cap / total_cap).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))}
+        for cap, sym in caps_by_symbol[:10]
+    ]
+    return sector_weights or None, top_holdings or None
+
+
+def _load_prev_metadata_cache(
+    prev_metadata_path: Path | None,
+) -> tuple[
+    dict[str, tuple[dict[str, str] | None, list[dict[str, str]] | None]],
+    tuple[dict[str, str] | None, list[dict[str, str]] | None],
+]:
+    cached_etfs: dict[str, tuple[dict[str, str] | None, list[dict[str, str]] | None]] = {}
+    cached_ir0001: tuple[dict[str, str] | None, list[dict[str, str]] | None] = (None, None)
+    if prev_metadata_path is None or not prev_metadata_path.exists():
+        return cached_etfs, cached_ir0001
+    try:
+        prev_meta = read_gzip_json(prev_metadata_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to read prev_metadata cache %s: %s", prev_metadata_path, exc)
+        return cached_etfs, cached_ir0001
+
+    stocks = prev_meta.get("stocks", []) if isinstance(prev_meta, dict) else []
+    for item in stocks:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol", "")).strip().upper()
+        if not sym:
+            continue
+        raw_sw = item.get("sectorWeights")
+        sw = (
+            {str(k): str(v) for k, v in raw_sw.items() if str(k).strip()}
+            if isinstance(raw_sw, dict) and raw_sw
+            else None
+        )
+        raw_th = item.get("topHoldings")
+        th = (
+            [
+                {"symbol": str(h.get("symbol", "")).strip().upper(), "weight": str(h.get("weight", ""))}
+                for h in raw_th
+                if isinstance(h, dict) and h.get("symbol") and h.get("weight")
+            ]
+            if isinstance(raw_th, list) and raw_th
+            else None
+        )
+        if not sw and not th:
+            continue
+        if sym == INDEX_RETURN_SYMBOL:
+            cached_ir0001 = (sw, th)
+        else:
+            cached_etfs[sym] = (sw, th)
+    return cached_etfs, cached_ir0001
 
 
 def _select_top_domestic_equity_etfs(
@@ -162,28 +250,23 @@ def build_metadata(
     client: PoliteHttpClient,
     symbol_directory: dict[str, tuple[str, str]],
     out_path: Path,
-    top_etf_count: int = 20,
+    top_etf_count: int = 100,
+    eod_prices: dict[str, str] | None = None,
+    prev_metadata_path: Path | None = None,
+    refresh_etf_holdings: bool = True,
 ) -> dict[str, Any]:
-    """Fetch company industry metadata + objective top-N ETF holdings and write metadata.json.gz."""
+    """Fetch company industry metadata, TAIEX (IR0001) cap weights, and ETF holdings into metadata.json.gz."""
     industry_names = fetch_industry_map(client)
 
     twse_companies = client.get_json(TWSE_COMPANY_INFO_URL)
     tpex_companies = client.get_json(TPEX_COMPANY_INFO_URL)
     etf_basic = client.get_json(TWSE_ETF_BASIC_URL)
 
-    try:
-        all_etf_payload = client.get_json(TWSE_ALL_ETF_URL)
-    except BlockedOrFetchError as exc:
-        logger.warning("all_etf.txt unavailable, will rely on ETFRank: %s", exc)
-        all_etf_payload = None
-
-    try:
-        etf_rank_payload = client.get_json(TWSE_ETF_RANK_URL)
-    except BlockedOrFetchError as exc:
-        logger.warning("ETFRank unavailable: %s", exc)
-        etf_rank_payload = None
+    cached_etfs, cached_ir0001 = _load_prev_metadata_cache(prev_metadata_path)
+    should_fetch_etf_holdings = refresh_etf_holdings or not cached_etfs
 
     company_map: dict[str, tuple[str, str, str]] = {}  # symbol -> (name, exchange, industryCode)
+    twse_shares: dict[str, Decimal] = {}
     if isinstance(twse_companies, list):
         for row in twse_companies:
             if not isinstance(row, dict):
@@ -194,6 +277,9 @@ def build_metadata(
             name = str(row.get("公司簡稱") or row.get("公司名稱") or "").strip()
             ind_code = str(row.get("產業別", "")).strip()
             company_map[code] = (name, "TSE", ind_code)
+            shares = parse_decimal_or_none(row.get("已發行普通股數或TDR原股發行股數"))
+            if shares is not None and shares > 0:
+                twse_shares[code] = shares
 
     if isinstance(tpex_companies, list):
         for row in tpex_companies:
@@ -228,29 +314,44 @@ def build_metadata(
             ind_code = company_map[sym][2]
             stock_industry_map[sym] = industry_names.get(ind_code) or "其他"
 
-    eod_etf_symbols = {sym for sym in all_symbols if is_etf_symbol(sym)}
-    top_etfs = _select_top_domestic_equity_etfs(
-        etf_info=etf_info,
-        all_etf_payload=all_etf_payload,
-        etf_rank_payload=etf_rank_payload,
-        eod_etf_symbols=eod_etf_symbols,
-        top_n=top_etf_count,
-    )
-    logger.info("Selected top %d domestic equity ETFs for PCF holdings: %s", len(top_etfs), ", ".join(top_etfs))
-
-    etf_constituents: dict[str, tuple[dict[str, str] | None, list[dict[str, str]] | None]] = {}
-    for etf_sym in top_etfs:
+    etf_constituents: dict[str, tuple[dict[str, str] | None, list[dict[str, str]] | None]] = dict(cached_etfs)
+    if should_fetch_etf_holdings:
         try:
-            body = client.get_text(MONEYDJ_HOLDINGS_URL, params={"etfid": f"{etf_sym}.TW"}, encoding="utf-8")
-            parsed = parse_moneydj_holdings_html(body)
-            sector_w, top_h = aggregate_etf_holdings(parsed, stock_industry_map)
-            etf_constituents[etf_sym] = (sector_w, top_h)
-            if sector_w:
-                logger.info("  %s: %d holdings, sectorWeights sum=%s", etf_sym, len(parsed), sum(Decimal(v) for v in sector_w.values()))
-            else:
-                logger.warning("  %s: skipped sectorWeights (parsed=%d)", etf_sym, len(parsed))
+            all_etf_payload = client.get_json(TWSE_ALL_ETF_URL)
         except BlockedOrFetchError as exc:
-            logger.warning("  %s: failed to fetch MoneyDJ holdings (%s)", etf_sym, exc)
+            logger.warning("all_etf.txt unavailable, will rely on ETFRank: %s", exc)
+            all_etf_payload = None
+
+        try:
+            etf_rank_payload = client.get_json(TWSE_ETF_RANK_URL)
+        except BlockedOrFetchError as exc:
+            logger.warning("ETFRank unavailable: %s", exc)
+            etf_rank_payload = None
+
+        eod_etf_symbols = {sym for sym in all_symbols if is_etf_symbol(sym)}
+        top_etfs = _select_top_domestic_equity_etfs(
+            etf_info=etf_info,
+            all_etf_payload=all_etf_payload,
+            etf_rank_payload=etf_rank_payload,
+            eod_etf_symbols=eod_etf_symbols,
+            top_n=top_etf_count,
+        )
+        logger.info("Selected top %d domestic equity ETFs for PCF holdings: %s", len(top_etfs), ", ".join(top_etfs))
+
+        for etf_sym in top_etfs:
+            try:
+                body = client.get_text(MONEYDJ_HOLDINGS_URL, params={"etfid": f"{etf_sym}.TW"}, encoding="utf-8")
+                parsed = parse_moneydj_holdings_html(body)
+                sector_w, top_h = aggregate_etf_holdings(parsed, stock_industry_map)
+                if sector_w:
+                    etf_constituents[etf_sym] = (sector_w, top_h)
+                    logger.info("  %s: %d holdings, sectorWeights sum=%s", etf_sym, len(parsed), sum(Decimal(v) for v in sector_w.values()))
+                else:
+                    logger.warning("  %s: skipped sectorWeights (parsed=%d)", etf_sym, len(parsed))
+            except BlockedOrFetchError as exc:
+                logger.warning("  %s: failed to fetch MoneyDJ holdings (%s)", etf_sym, exc)
+    else:
+        logger.info("Reusing cached constituent weights for %d ETFs from prev_metadata", len(cached_etfs))
 
     stocks_out: list[dict[str, Any]] = []
     for sym in all_symbols:
@@ -307,6 +408,31 @@ def build_metadata(
                     "exposureMultiplier": "1",
                 }
             )
+
+    ir_sector_w, ir_top_h = (
+        compute_taiex_benchmark_weights(twse_shares, eod_prices, stock_industry_map)
+        if eod_prices
+        else cached_ir0001
+    )
+    if not ir_sector_w:
+        ir_sector_w, ir_top_h = cached_ir0001
+    if ir_sector_w:
+        ir_entry: dict[str, Any] = {
+            "symbol": INDEX_RETURN_SYMBOL,
+            "name": "發行量加權股價報酬指數",
+            "exchange": "TSE",
+            "market": "TW",
+            "currency": "TWD",
+            "assetType": "ETF",
+            "industryCode": "B0",
+            "industryName": "大盤指數",
+            "etfScope": "BROAD_EQUITY",
+            "exposureMultiplier": "1",
+            "sectorWeights": ir_sector_w,
+        }
+        if ir_top_h:
+            ir_entry["topHoldings"] = ir_top_h
+        stocks_out.append(ir_entry)
 
     payload = {"stocks": stocks_out}
     write_gzip_json(out_path, payload)

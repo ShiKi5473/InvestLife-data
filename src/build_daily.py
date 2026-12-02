@@ -27,6 +27,8 @@ def build_daily_bundle(
     skip_if_unchanged: bool = False,
     calendar_years: list[int] | None = None,
     manual_holidays_path: Path | None = None,
+    top_etf_count: int = 100,
+    refresh_etf_holdings: bool = False,
 ) -> int:
     """Build daily static bundle into a staging dir, validate strictly, and promote only on success.
 
@@ -56,7 +58,16 @@ def build_daily_bundle(
         )
         merge_and_write_eod(stage_dir / month_rel, eod_rows, existing_path=existing_month)
 
-        build_metadata(client=client, symbol_directory=symbol_directory, out_path=stage_dir / "metadata.json.gz")
+        eod_prices = {sym: close for _, sym, close in eod_rows}
+        build_metadata(
+            client=client,
+            symbol_directory=symbol_directory,
+            out_path=stage_dir / "metadata.json.gz",
+            top_etf_count=top_etf_count,
+            eod_prices=eod_prices,
+            prev_metadata_path=prev_metadata_path,
+            refresh_etf_holdings=refresh_etf_holdings,
+        )
         fetch_and_write_calendars(
             client=client,
             years=years,
@@ -94,6 +105,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=float, default=3.1, help="Minimum HTTP interval seconds (>= 3.0)")
     parser.add_argument("--calendar-years", nargs="*", type=int, default=None, help="Specific calendar years to fetch")
     parser.add_argument("--manual-holidays", default="config/manual_holidays.json", help="Manual closure overrides JSON")
+    parser.add_argument("--top-etf-count", type=int, default=100, help="Max top domestic equity ETFs to cover")
+    parser.add_argument(
+        "--refresh-etf-holdings",
+        action="store_true",
+        help="Re-fetch ETF holdings from MoneyDJ instead of reusing prev-metadata cache",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -108,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         skip_if_unchanged=args.skip_if_unchanged,
         calendar_years=args.calendar_years,
         manual_holidays_path=Path(args.manual_holidays) if args.manual_holidays else None,
+        top_etf_count=args.top_etf_count,
+        refresh_etf_holdings=args.refresh_etf_holdings,
     )
     # Exit 0 on skip-if-unchanged so scheduled fallback slots exit cleanly unless caller checks flag
     if rc == 2:

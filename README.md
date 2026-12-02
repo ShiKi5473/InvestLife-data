@@ -14,7 +14,7 @@ dist/
 ├── eod/
 │   ├── YYYY.csv.gz          # 已結束年度之歷史收盤價（date,symbol,close），一次性產生後不變動
 │   └── YYYY-MM.csv.gz       # 當月每日累積收盤價（含上市、上櫃個股與 ETF、以及報酬指數 IR0001）
-├── metadata.json.gz         # 個股產業別與 ETF 分類／槓桿乘數／proxy／前 20 大國內股票型 ETF 權重與前 10 大成分股
+├── metadata.json.gz         # 個股產業別與 ETF 分類／槓桿乘數／proxy／前 100 大國內股票型 ETF 及加權指數（IR0001）權重與成分股
 └── calendar/
     └── YYYY.json            # 開休市日曆（holidays、holidayDetails、tradingDays）
 ```
@@ -40,8 +40,9 @@ dist/
 | 上市公司產業別 | `https://openapi.twse.com.tw/v1/opendata/t187ap03_L` | `公司代號`, `公司簡稱`, `產業別` | 每日例行 | 成功（200，1,098 家） | 低 |
 | 上櫃公司產業別 | `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O` | `SecuritiesCompanyCode`, `CompanyAbbreviation`, `SecuritiesIndustryCode` | 每日例行 | 成功（200，900 家） | 低 |
 | ETF 基本資料與追蹤指數 | `https://openapi.twse.com.tw/v1/opendata/t187ap47_L` | `基金代號`, `基金簡稱`, `基金類型`, `標的指數/追蹤指數名稱`, `是否包含國外成分股` | 每日例行 | 成功（200，283 檔，含全數 52 檔 L/R） | 低 |
-| ETF 規模與排行（客觀選池） | `https://mis.twse.com.tw/stock/data/all_etf.txt`（單位數 `c` × 淨值 `f`）<br>`https://openapi.twse.com.tw/v1/ETFReport/ETFRank` | 計算規模排行取前 20 大國內股票型 ETF | 盤中／盤後 | 成功（200） | 中（若 `all_etf.txt` 失敗可自動降級用 `ETFRank`） |
-| ETF 成分持股明細 | `https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={SYMBOL}.TW` | HTML 表格抽取 `(代碼.TW)` 與百分比權重 | 每日盤後投信公布 | 成功（前 20 大中 18 檔通過權重驗證，2 檔主動式 ETF 因非台股/現金部位 >15% 略過 `sectorWeights`） | **中高**（第三方網站可能封鎖雲端機房 IP；若個別抓取失敗只略過該 ETF 成分並記錄 warning，不阻斷收盤價發布） |
+| ETF 規模與排行（客觀選池） | `https://mis.twse.com.tw/stock/data/all_etf.txt`（單位數 `c` × 淨值 `f`）<br>`https://openapi.twse.com.tw/v1/ETFReport/ETFRank` | 依客觀規模排序涵蓋前 100 大國內股票型 ETF（約涵蓋全部國內股票型 ETF） | 盤中／盤後 | 成功（200） | 中（若 `all_etf.txt` 失敗可自動降級用 `ETFRank`） |
+| 加權指數 `IR0001` 產業／權重 | 由 `t187ap03_L`（`已發行普通股數或TDR原股發行股數`）× `STOCK_DAY_ALL` 收盤價計算 | 直接算出上市公司市值加權 `sectorWeights` 與前 10 大成分，供加權正2／反1 作為 `proxySymbol` | 每個交易日 0 額外請求 | 成功 | 無 |
+| ETF 成分持股明細 | `https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={SYMBOL}.TW` | HTML 表格抽取 `(代碼.TW)`／`(代碼.TWO)` 與百分比權重 | 每日盤後投信公布 | 成功（平日沿用前版快取；每週一及手動觸發全量重抓） | **中高**（第三方網站可能封鎖雲端機房 IP；若個別抓取失敗自動沿用前版快取並記錄 warning） |
 | 開休市日曆 | `https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=YYYY0101&response=json` <br> `https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule` | 排除含「開始交易日／最後交易日」列，保留法定假日與「市場無交易」，並合併 `config/manual_holidays.json` | 每年下半年公布次年 | 成功（2026 年 24 休市/243 交易日；2027 年 26 休市/242 交易日） | 低 |
 
 ---

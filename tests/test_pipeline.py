@@ -19,7 +19,19 @@ from src.common import (
 )
 from src.etf_rules import classify_etf
 from src.fetch_calendar import build_year_calendar, load_manual_holiday_overrides, parse_rwd_holiday_rows
-from src.fetch_metadata import aggregate_etf_holdings, parse_moneydj_holdings_html
+from src.fetch_metadata import (
+    MONEYDJ_HOLDINGS_URL,
+    TWSE_ALL_ETF_URL,
+    TWSE_COMPANY_INFO_URL,
+    TWSE_ETF_BASIC_URL,
+    TWSE_ETF_RANK_URL,
+    TWSE_INDUSTRY_URL,
+    TPEX_COMPANY_INFO_URL,
+    aggregate_etf_holdings,
+    build_metadata,
+    compute_taiex_benchmark_weights,
+    parse_moneydj_holdings_html,
+)
 from src.manifest import build_manifest
 from src.validate import validate_bundle
 
@@ -82,8 +94,12 @@ class PipelineUnitTests(unittest.TestCase):
             classify_etf("00631L", "元大台灣50正2", "槓桿／反向ETF", "臺灣50指數"),
         )
         self.assertEqual(
-            ("BROAD_EQUITY", "-1", "0050"),
+            ("BROAD_EQUITY", "-1", "IR0001"),
             classify_etf("00664R", "國泰臺灣加權反1", "槓桿／反向ETF", "發行量加權股價日報酬反向一倍指數"),
+        )
+        self.assertEqual(
+            ("BROAD_EQUITY", "2", "IR0001"),
+            classify_etf("00685L", "群益臺灣加權正2", "槓桿／反向ETF", "發行量加權股價日報酬正向兩倍指數"),
         )
         self.assertEqual(
             ("BOND", "2", "00679B"),
@@ -103,20 +119,96 @@ class PipelineUnitTests(unittest.TestCase):
         <table>
           <tr><td><a href="#">台積電(2330.TW)</a></td><td>60.00</td><td>1000</td></tr>
           <tr><td><a href="#">聯發科(2454.TW)</a></td><td>20.00</td><td>200</td></tr>
-          <tr><td><a href="#">國泰金(2882.TW)</a></td><td>18.00</td><td>500</td></tr>
+          <tr><td><a href="#">國泰金(2882.TW)</a></td><td>10.00</td><td>500</td></tr>
+          <tr><td><a href="#">環球晶(6488.TWO)</a></td><td>8.00</td><td>100</td></tr>
         </table>
         """
         parsed = parse_moneydj_holdings_html(sample_html)
-        self.assertEqual(3, len(parsed))
+        self.assertEqual(4, len(parsed))
         sector_weights, top_holdings = aggregate_etf_holdings(
             parsed,
-            {"2330": "半導體業", "2454": "半導體業", "2882": "金融保險業"},
+            {"2330": "半導體業", "2454": "半導體業", "2882": "金融保險業", "6488": "半導體業"},
         )
         self.assertIsNotNone(sector_weights)
-        self.assertEqual("0.8", sector_weights["半導體業"])
-        self.assertEqual("0.18", sector_weights["金融保險業"])
+        self.assertEqual("0.88", sector_weights["半導體業"])
+        self.assertEqual("0.1", sector_weights["金融保險業"])
         self.assertEqual("2330", top_holdings[0]["symbol"])
         self.assertEqual("0.6", top_holdings[0]["weight"])
+
+    def test_taiex_benchmark_weights_and_metadata_cache_reuse(self) -> None:
+        twse_shares = {
+            "2330": Decimal("100"),
+            "2882": Decimal("100"),
+            "0050": Decimal("9999"),  # ETF excluded from TAIEX
+            "9103": Decimal("9999"),  # TDR excluded from TAIEX
+        }
+        eod_prices = {"2330": "10", "2882": "5", "0050": "200", "9103": "20"}
+        industry_map = {"2330": "半導體業", "2882": "金融保險業"}
+        sector_w, top_h = compute_taiex_benchmark_weights(twse_shares, eod_prices, industry_map)
+        self.assertIsNotNone(sector_w)
+        # Market cap: 2330=1000 (2/3), 2882=500 (1/3)
+        self.assertEqual("0.6667", sector_w["半導體業"])
+        self.assertEqual("0.3333", sector_w["金融保險業"])
+        self.assertEqual(["2330", "2882"], [h["symbol"] for h in top_h])
+
+        class StubClient:
+            def __init__(self) -> None:
+                self.moneydj_calls = 0
+
+            def get_json(self, url: str, params: dict | None = None):
+                if url == TWSE_INDUSTRY_URL:
+                    return {"tse": [{"code": "24", "name": "半導體業"}, {"code": "17", "name": "金融保險業"}], "otc": []}
+                if url == TWSE_COMPANY_INFO_URL:
+                    return [
+                        {"公司代號": "2330", "公司簡稱": "台積電", "產業別": "24", "已發行普通股數或TDR原股發行股數": "100"},
+                        {"公司代號": "2882", "公司簡稱": "國泰金", "產業別": "17", "已發行普通股數或TDR原股發行股數": "100"},
+                    ]
+                if url == TPEX_COMPANY_INFO_URL:
+                    return []
+                if url == TWSE_ETF_BASIC_URL:
+                    return [
+                        {"基金代號": "0050", "基金簡稱": "元大台灣50", "基金類型": "國內成分證券ETF", "標的指數/追蹤指數名稱": "臺灣50", "是否包含國外成分股": "否"},
+                        {"基金代號": "00685L", "基金簡稱": "群益臺灣加權正2", "基金類型": "槓桿/反向ETF", "標的指數/追蹤指數名稱": "發行量加權股價", "是否包含國外成分股": "否"},
+                    ]
+                if url in (TWSE_ALL_ETF_URL, TWSE_ETF_RANK_URL):
+                    raise AssertionError("Should skip ETF rank calls when reusing cache")
+                raise AssertionError(f"Unexpected JSON URL: {url}")
+
+            def get_text(self, url: str, params: dict | None = None, encoding: str = "utf-8"):
+                if url == MONEYDJ_HOLDINGS_URL:
+                    self.moneydj_calls += 1
+                raise AssertionError("Should not call MoneyDJ when refresh_etf_holdings=False")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_path = Path(tmp) / "prev_metadata.json.gz"
+            out_path = Path(tmp) / "metadata.json.gz"
+            write_gzip_json(
+                prev_path,
+                {
+                    "stocks": [
+                        {
+                            "symbol": "0050",
+                            "sectorWeights": {"半導體業": "0.60", "金融保險業": "0.40"},
+                            "topHoldings": [{"symbol": "2330", "weight": "0.55"}],
+                        }
+                    ]
+                },
+            )
+            stub = StubClient()
+            payload = build_metadata(
+                client=stub,
+                symbol_directory={"2330": ("台積電", "TSE"), "2882": ("國泰金", "TSE")},
+                out_path=out_path,
+                eod_prices={"2330": "10", "2882": "5"},
+                prev_metadata_path=prev_path,
+                refresh_etf_holdings=False,
+            )
+            self.assertEqual(0, stub.moneydj_calls)
+            by_sym = {item["symbol"]: item for item in payload["stocks"]}
+            self.assertEqual("0.60", by_sym["0050"]["sectorWeights"]["半導體業"])
+            self.assertEqual("IR0001", by_sym["00685L"]["proxySymbol"])
+            self.assertEqual("0.6667", by_sym["IR0001"]["sectorWeights"]["半導體業"])
+            self.assertEqual("2330", by_sym["IR0001"]["topHoldings"][0]["symbol"])
 
     def test_historical_parsers(self) -> None:
         twse_json = {
