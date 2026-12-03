@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import logging
 from collections import defaultdict
 from datetime import date
@@ -20,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 TWSE_DAILY_ALL_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TPEX_DAILY_CLOSE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+TWSE_DAILY_ALL_RWD_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL"
 TWSE_MFI94U_OPEN_URL = "https://openapi.twse.com.tw/v1/indicesReport/MFI94U"
 TWSE_MFI94U_RWD_URL = "https://www.twse.com.tw/rwd/zh/TAIEX/MFI94U"
 
@@ -43,6 +46,8 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
     tpex_raw = client.get_json(TPEX_DAILY_CLOSE_URL)
     if not isinstance(tpex_raw, list) or not tpex_raw:
         raise BlockedOrFetchError("Empty or invalid TPEx daily close payload", TPEX_DAILY_CLOSE_URL)
+
+    twse_raw = _refresh_twse_if_stale(client, twse_raw, tpex_raw)
 
     twse_dates: set[date] = set()
     tpex_dates: set[date] = set()
@@ -100,6 +105,59 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
     rows = [(date_iso, symbol, by_symbol[symbol]) for symbol in sorted(by_symbol)]
     logger.info("Fetched EOD %s: %d symbols (incl. %s)", date_iso, len(rows), INDEX_RETURN_SYMBOL)
     return twse_date, rows, symbol_directory
+
+
+def _payload_dates(raw: list) -> set[date]:
+    dates: set[date] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            d = parse_roc_or_iso_date(str(item.get("Date", "")))
+            if d is not None:
+                dates.add(d)
+    return dates
+
+
+def _refresh_twse_if_stale(client: PoliteHttpClient, twse_raw: list, tpex_raw: list) -> list:
+    """TWSE OpenAPI STOCK_DAY_ALL often lags hours (sometimes until next morning) behind TPEx.
+
+    When TWSE is older than TPEx, fall back to the www.twse.com.tw RWD endpoint (CSV),
+    converted to the OpenAPI field shape.
+    """
+    twse_dates = _payload_dates(twse_raw)
+    tpex_dates = _payload_dates(tpex_raw)
+    if not twse_dates or not tpex_dates or max(twse_dates) >= max(tpex_dates):
+        return twse_raw
+    logger.warning(
+        "TWSE OpenAPI stale (%s < TPEx %s); falling back to RWD STOCK_DAY_ALL",
+        max(twse_dates), max(tpex_dates),
+    )
+    try:
+        text = client.get_text(TWSE_DAILY_ALL_RWD_URL, params={"response": "csv"}, encoding="utf-8")
+    except BlockedOrFetchError as exc:
+        logger.warning("TWSE RWD fallback failed: %s", exc)
+        return twse_raw
+    rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
+    header_idx = next((i for i, r in enumerate(rows) if "證券代號" in r and "收盤價" in r), None)
+    if header_idx is None:
+        logger.warning("TWSE RWD fallback: unexpected CSV layout")
+        return twse_raw
+    header = [h.strip() for h in rows[header_idx]]
+    col = {name: header.index(name) for name in ("證券代號", "證券名稱", "收盤價")}
+    date_col = header.index("日期") if "日期" in header else None
+    converted: list[dict] = []
+    for r in rows[header_idx + 1:]:
+        if len(r) < len(header) or not r[col["證券代號"]].strip():
+            continue
+        converted.append({
+            "Date": r[date_col].strip() if date_col is not None else "",
+            "Code": r[col["證券代號"]].strip(),
+            "Name": r[col["證券名稱"]].strip(),
+            "ClosingPrice": r[col["收盤價"]].strip(),
+        })
+    if not converted or _payload_dates(converted) != {max(tpex_dates)}:
+        logger.warning("TWSE RWD fallback did not yield TPEx date; keeping OpenAPI payload")
+        return twse_raw
+    return converted
 
 
 def _fetch_ir0001_for_date(client: PoliteHttpClient, target_date: date) -> str:
