@@ -19,6 +19,12 @@ from src.common import (
 )
 from src.etf_rules import classify_etf
 from src.fetch_calendar import build_year_calendar, load_manual_holiday_overrides, parse_rwd_holiday_rows
+from src.fetch_eod import (
+    TPEX_DAILY_CLOSE_URL,
+    TWSE_DAILY_ALL_URL,
+    TWSE_MI_INDEX_URL,
+    fetch_daily_eod,
+)
 from src.fetch_metadata import (
     MONEYDJ_HOLDINGS_URL,
     TWSE_ALL_ETF_URL,
@@ -245,6 +251,44 @@ class PipelineUnitTests(unittest.TestCase):
             ],
         }
         self.assertEqual({"6488": "420.5"}, parse_tpex_daily_quotes(tpex_json))
+
+    def test_fetch_daily_eod_falls_back_to_mi_index_when_twse_openapi_lags(self) -> None:
+        test_case = self
+
+        class StubEodClient:
+            def get_json(self, url: str, params: dict | None = None):
+                if url == TWSE_DAILY_ALL_URL:
+                    return [{"Date": "1151202", "Code": "2330", "Name": "台積電", "ClosingPrice": "1040.00"}]
+                if url == TPEX_DAILY_CLOSE_URL:
+                    return [{"Date": "1151203", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶", "Close": "425.00"}]
+                if url == TWSE_MI_INDEX_URL:
+                    test_case.assertEqual({"date": "20261203", "type": "ALLBUT0999", "response": "json"}, params)
+                    return {
+                        "stat": "OK",
+                        "date": "20261203",
+                        "tables": [
+                            {
+                                "title": "報酬指數(臺灣證券交易所)",
+                                "fields": ["報酬指數", "收盤指數"],
+                                "data": [["發行量加權股價報酬指數", "97,227.89"]],
+                            },
+                            {
+                                "title": "115年12月03日 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))",
+                                "fields": ["證券代號", "證券名稱", "收盤價"],
+                                "data": [["2330", "台積電", "1,060.00"]],
+                            },
+                        ],
+                    }
+                raise AssertionError(f"Unexpected JSON URL: {url}")
+
+        target_date, rows, directory = fetch_daily_eod(StubEodClient())
+        self.assertEqual(date(2026, 12, 3), target_date)
+        by_sym = {sym: close for _, sym, close in rows}
+        self.assertEqual("1060", by_sym["2330"])
+        self.assertEqual("425", by_sym["6488"])
+        self.assertEqual("97227.89", by_sym[INDEX_RETURN_SYMBOL])
+        self.assertEqual(("台積電", "TSE"), directory["2330"])
+        self.assertEqual(("環球晶", "OTC"), directory["6488"])
 
     def _create_valid_bundle(self, root: Path, row_count: int = 1550) -> None:
         rows = [("2026-12-01", f"{i:04d}", "100") for i in range(1000, 1000 + row_count)]

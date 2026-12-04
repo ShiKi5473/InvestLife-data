@@ -19,9 +19,77 @@ from src.http_client import BlockedOrFetchError, PoliteHttpClient
 logger = logging.getLogger(__name__)
 
 TWSE_DAILY_ALL_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TWSE_MI_INDEX_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TPEX_DAILY_CLOSE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TWSE_MFI94U_OPEN_URL = "https://openapi.twse.com.tw/v1/indicesReport/MFI94U"
 TWSE_MFI94U_RWD_URL = "https://www.twse.com.tw/rwd/zh/TAIEX/MFI94U"
+
+
+def _find_header_index(fields: list[str], candidates: Iterable[str]) -> int | None:
+    normalized = [f.strip().replace("\u3000", "").replace(" ", "") for f in fields]
+    for cand in candidates:
+        for idx, col in enumerate(normalized):
+            if cand in col:
+                return idx
+    return None
+
+
+def _fetch_twse_mi_index_for_date(
+    client: PoliteHttpClient,
+    target_date: date,
+) -> tuple[dict[str, str], dict[str, tuple[str, str]], str | None] | None:
+    """Fallback to TWSE RWD MI_INDEX for target_date when OpenAPI STOCK_DAY_ALL lags behind."""
+    rwd = client.get_json(
+        TWSE_MI_INDEX_URL,
+        params={"date": target_date.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"},
+    )
+    if not isinstance(rwd, dict) or str(rwd.get("stat", "")).upper() != "OK":
+        return None
+    rwd_date = parse_roc_or_iso_date(str(rwd.get("date", "")))
+    if rwd_date is not None and rwd_date != target_date:
+        return None
+
+    prices: dict[str, str] = {}
+    directory: dict[str, tuple[str, str]] = {}
+    ir0001: str | None = None
+
+    for table in rwd.get("tables", []):
+        if not isinstance(table, dict):
+            continue
+        title = str(table.get("title", ""))
+        fields = [str(f) for f in table.get("fields", [])]
+        rows = table.get("data", [])
+
+        if "報酬指數" in title and "臺灣證券交易所" in title:
+            name_idx = _find_header_index(fields, ("報酬指數",)) or 0
+            val_idx = _find_header_index(fields, ("收盤指數",)) or 1
+            for row in rows:
+                if not isinstance(row, list) or len(row) <= max(name_idx, val_idx):
+                    continue
+                if "發行量加權股價報酬指數" in str(row[name_idx]):
+                    ir0001 = parse_price(row[val_idx])
+                    break
+        elif "每日收盤行情" in title:
+            sym_idx = _find_header_index(fields, ("證券代號",))
+            name_idx = _find_header_index(fields, ("證券名稱",))
+            close_idx = _find_header_index(fields, ("收盤價",))
+            if sym_idx is None or close_idx is None:
+                continue
+            for row in rows:
+                if not isinstance(row, list) or len(row) <= max(sym_idx, close_idx):
+                    continue
+                code = str(row[sym_idx]).strip().upper()
+                if not is_eligible_security(code):
+                    continue
+                name = str(row[name_idx]).strip() if (name_idx is not None and len(row) > name_idx) else ""
+                directory.setdefault(code, (name, "TSE"))
+                price = parse_price(row[close_idx])
+                if price is not None:
+                    prices[code] = price
+
+    if not prices:
+        return None
+    return prices, directory, ir0001
 
 
 class EodRow(tuple):
@@ -46,8 +114,10 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
 
     twse_dates: set[date] = set()
     tpex_dates: set[date] = set()
-    by_symbol: dict[str, str] = {}
-    symbol_directory: dict[str, tuple[str, str]] = {}
+    twse_by_symbol: dict[str, str] = {}
+    twse_directory: dict[str, tuple[str, str]] = {}
+    tpex_by_symbol: dict[str, str] = {}
+    tpex_directory: dict[str, tuple[str, str]] = {}
 
     for item in twse_raw:
         if not isinstance(item, dict):
@@ -59,10 +129,10 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
         name = str(item.get("Name", "")).strip()
         if not is_eligible_security(code):
             continue
-        symbol_directory.setdefault(code, (name, "TSE"))
+        twse_directory.setdefault(code, (name, "TSE"))
         price = parse_price(item.get("ClosingPrice"))
         if price is not None:
-            by_symbol[code] = price
+            twse_by_symbol[code] = price
 
     for item in tpex_raw:
         if not isinstance(item, dict):
@@ -74,10 +144,10 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
         name = str(item.get("CompanyName", "")).strip()
         if not is_eligible_security(code):
             continue
-        symbol_directory.setdefault(code, (name, "OTC"))
+        tpex_directory.setdefault(code, (name, "OTC"))
         price = parse_price(item.get("Close"))
-        if price is not None and code not in by_symbol:
-            by_symbol[code] = price
+        if price is not None:
+            tpex_by_symbol[code] = price
 
     if len(twse_dates) != 1 or len(tpex_dates) != 1:
         raise BlockedOrFetchError(
@@ -87,13 +157,38 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
 
     twse_date = next(iter(twse_dates))
     tpex_date = next(iter(tpex_dates))
-    if twse_date != tpex_date:
+    ir0001_close: str | None = None
+
+    if twse_date < tpex_date:
+        logger.warning(
+            "TWSE OpenAPI STOCK_DAY_ALL (%s) lags behind TPEx (%s); falling back to TWSE RWD MI_INDEX",
+            twse_date,
+            tpex_date,
+        )
+        fallback = _fetch_twse_mi_index_for_date(client, tpex_date)
+        if fallback is None:
+            raise BlockedOrFetchError(
+                f"Exchange EOD date mismatch (TWSE={twse_date}, TPEx={tpex_date}); TWSE RWD MI_INDEX not yet ready",
+                TWSE_MI_INDEX_URL,
+            )
+        twse_by_symbol, twse_directory, ir0001_close = fallback
+        twse_date = tpex_date
+    elif twse_date != tpex_date:
         raise BlockedOrFetchError(
             f"Exchange EOD date mismatch (TWSE={twse_date}, TPEx={tpex_date}); exchange may still be updating",
             TPEX_DAILY_CLOSE_URL,
         )
 
-    ir0001_close = _fetch_ir0001_for_date(client, twse_date)
+    by_symbol = dict(twse_by_symbol)
+    for code, price in tpex_by_symbol.items():
+        by_symbol.setdefault(code, price)
+
+    symbol_directory = dict(twse_directory)
+    for code, meta in tpex_directory.items():
+        symbol_directory.setdefault(code, meta)
+
+    if ir0001_close is None:
+        ir0001_close = _fetch_ir0001_for_date(client, twse_date)
     by_symbol[INDEX_RETURN_SYMBOL] = ir0001_close
 
     date_iso = twse_date.isoformat()
@@ -103,7 +198,11 @@ def fetch_daily_eod(client: PoliteHttpClient) -> tuple[date, list[tuple[str, str
 
 
 def _fetch_ir0001_for_date(client: PoliteHttpClient, target_date: date) -> str:
-    open_raw = client.get_json(TWSE_MFI94U_OPEN_URL)
+    try:
+        open_raw = client.get_json(TWSE_MFI94U_OPEN_URL)
+    except BlockedOrFetchError as exc:
+        logger.warning("OpenAPI MFI94U failed (%s); falling back to RWD MFI94U", exc)
+        open_raw = None
     if isinstance(open_raw, list):
         for item in open_raw:
             if not isinstance(item, dict):

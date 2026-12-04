@@ -60,10 +60,15 @@ class PoliteHttpClient:
         if elapsed < target:
             time.sleep(target - elapsed)
 
-    def _request_once(self, url: str, params: dict[str, Any] | None = None) -> requests.Response:
+    def _request_once(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> requests.Response:
         self._wait_rate_limit()
         self._last_request_monotonic = time.monotonic()
-        return self._session.get(url, params=params, timeout=self.timeout_sec)
+        return self._session.get(url, params=params, headers=headers, timeout=self.timeout_sec)
 
     def get_json(self, url: str, params: dict[str, Any] | None = None, encoding: str | None = None) -> Any:
         """Fetch JSON payload with rate-limiting, HTML block detection, and exponential backoff."""
@@ -71,7 +76,7 @@ class PoliteHttpClient:
         last_status: int | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                resp = self._request_once(url, params=params)
+                resp = self._request_once(url, params=params, headers={"Accept": "application/json"})
                 last_status = resp.status_code
                 if resp.status_code in (403, 429) or resp.status_code >= 500:
                     raise BlockedOrFetchError(
